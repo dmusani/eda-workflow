@@ -1,5 +1,6 @@
 import logging
 import os
+import warnings
 from typing import Optional, TypedDict
 
 import pandas as pd
@@ -19,6 +20,234 @@ def load_prompt(filename: str) -> str:
     prompt_path = os.path.join(PROMPTS_DIR, filename)
     with open(prompt_path, "r") as f:
         return f.read()
+
+
+# ---------------------------------------------------------------------------
+# Analysis helpers
+#
+# Pure pandas functions: DataFrame in, JSON-friendly dict out. They are kept at
+# module level so they can be tested without an LLM or a compiled graph. Output
+# sizes are capped because each result is stringified into an LLM prompt.
+# ---------------------------------------------------------------------------
+MAX_GROUP_CARDINALITY = 20   # a column with more unique values is not a useful grouping key
+MAX_GROUP_COLUMNS = 3
+MAX_NUMERIC_COLUMNS = 5
+MAX_GROUPS_SHOWN = 10
+CORRELATION_THRESHOLD = 0.3  # minimum |r| reported as a relationship
+ETA_SQUARED_THRESHOLD = 0.06  # medium effect size or larger
+MAX_FINDINGS = 10
+DATE_PATTERN = r"^\s*\d{1,4}[-/.]\d{1,2}[-/.]\d{1,4}"
+
+
+def _split_columns(df: pd.DataFrame):
+    numeric = df.select_dtypes(include=["number"]).columns.tolist()
+    categorical = df.select_dtypes(include=["object", "category"]).columns.tolist()
+    return numeric, categorical
+
+
+def _grouping_columns(df: pd.DataFrame, categorical: list) -> list:
+    """Categorical columns with few enough unique values to group by (excludes ID-like columns)."""
+    return [
+        col for col in categorical
+        if 2 <= df[col].nunique() <= MAX_GROUP_CARDINALITY
+        and df[col].nunique() <= len(df) * 0.5
+    ]
+
+
+def _compute_aggregates(df: pd.DataFrame) -> dict:
+    """Group-by count, mean and sum of the numeric columns for each low-cardinality categorical column."""
+    numeric, categorical = _split_columns(df)
+    group_cols = _grouping_columns(df, categorical)[:MAX_GROUP_COLUMNS]
+    value_cols = numeric[:MAX_NUMERIC_COLUMNS]
+
+    if not group_cols or not value_cols:
+        return {
+            "group_columns": group_cols,
+            "value_columns": value_cols,
+            "aggregates": {},
+            "note": "Needs at least one low-cardinality categorical column and one numeric column.",
+        }
+
+    aggregates = {}
+    for group_col in group_cols:
+        grouped = df.groupby(group_col)
+        stats = grouped[value_cols].agg(["mean", "sum"]).round(2)
+        counts = grouped.size().sort_values(ascending=False)
+        aggregates[group_col] = {
+            str(group): {
+                "count": int(counts[group]),
+                **{
+                    f"{col}_{stat}": float(stats.loc[group, (col, stat)])
+                    for col in value_cols
+                    for stat in ("mean", "sum")
+                },
+            }
+            for group in counts.head(MAX_GROUPS_SHOWN).index
+        }
+
+    return {
+        "group_columns": group_cols,
+        "value_columns": value_cols,
+        "aggregates": aggregates,
+    }
+
+
+def _analyze_relationships(df: pd.DataFrame) -> dict:
+    """Pearson correlations between numeric columns, and eta-squared for categorical -> numeric."""
+    numeric, categorical = _split_columns(df)
+    usable = [col for col in numeric if df[col].nunique() > 1]
+
+    numeric_pairs = []
+    if len(usable) >= 2:
+        corr = df[usable].corr()
+        for i, col_a in enumerate(usable):
+            for col_b in usable[i + 1:]:
+                value = corr.loc[col_a, col_b]
+                if pd.notna(value) and abs(value) >= CORRELATION_THRESHOLD:
+                    numeric_pairs.append(
+                        {"column_a": col_a, "column_b": col_b, "correlation": round(float(value), 3)}
+                    )
+        numeric_pairs.sort(key=lambda p: abs(p["correlation"]), reverse=True)
+
+    # Eta-squared: share of a numeric column's variance explained by a categorical column (0 to 1).
+    categorical_effects = []
+    for group_col in _grouping_columns(df, categorical)[:MAX_GROUP_COLUMNS]:
+        for num_col in usable[:MAX_NUMERIC_COLUMNS]:
+            sub = df[[group_col, num_col]].dropna()
+            total_ss = ((sub[num_col] - sub[num_col].mean()) ** 2).sum()
+            if total_ss == 0:
+                continue
+            grouped = sub.groupby(group_col)[num_col]
+            between_ss = (grouped.count() * (grouped.mean() - sub[num_col].mean()) ** 2).sum()
+            eta_squared = float(between_ss / total_ss)
+            if eta_squared >= ETA_SQUARED_THRESHOLD:
+                categorical_effects.append(
+                    {"categorical_column": group_col, "numeric_column": num_col,
+                     "eta_squared": round(eta_squared, 3)}
+                )
+    categorical_effects.sort(key=lambda p: p["eta_squared"], reverse=True)
+
+    return {
+        "numeric_columns_compared": usable,
+        "strong_numeric_correlations": numeric_pairs[:MAX_FINDINGS],
+        "categorical_numeric_associations": categorical_effects[:MAX_FINDINGS],
+    }
+
+
+def _detect_outliers(df: pd.DataFrame) -> dict:
+    """IQR outlier detection (1.5x fence = outlier, 3x fence = extreme) for each numeric column."""
+    numeric, _ = _split_columns(df)
+    checked, skipped, flagged = [], [], []
+
+    for col in numeric:
+        series = df[col].dropna()
+        if len(series) < 4:
+            skipped.append(col)
+            continue
+        q1, q3 = series.quantile(0.25), series.quantile(0.75)
+        iqr = q3 - q1
+        if iqr == 0:
+            skipped.append(col)  # no spread in the middle 50%, so IQR fences are meaningless
+            continue
+        checked.append(col)
+
+        lower, upper = q1 - 1.5 * iqr, q3 + 1.5 * iqr
+        outliers = series[(series < lower) | (series > upper)]
+        if outliers.empty:
+            continue
+        extreme_count = int(((series < q1 - 3 * iqr) | (series > q3 + 3 * iqr)).sum())
+        farthest = outliers.reindex((outliers - series.median()).abs().sort_values(ascending=False).index)
+        flagged.append({
+            "column": col,
+            "outlier_count": int(len(outliers)),
+            "outlier_pct": round(len(outliers) / len(series) * 100, 2),
+            "extreme_outlier_count": extreme_count,
+            "lower_fence": round(float(lower), 2),
+            "upper_fence": round(float(upper), 2),
+            "column_min": round(float(series.min()), 2),
+            "column_max": round(float(series.max()), 2),
+            "most_extreme_values": [round(float(v), 2) for v in farthest.head(5)],
+        })
+
+    flagged.sort(key=lambda f: f["outlier_pct"], reverse=True)
+    return {
+        "columns_checked": checked,
+        "columns_skipped": skipped,
+        "columns_with_outliers": [f["column"] for f in flagged],
+        "outlier_details": flagged[:MAX_FINDINGS],
+    }
+
+
+def _find_datetime_columns(df: pd.DataFrame) -> dict:
+    """Find date columns, including dates stored as strings. Returns {column: parsed datetime Series}."""
+    found = {}
+    for col in df.select_dtypes(include=["datetime"]).columns:
+        found[col] = df[col]
+    for col in df.select_dtypes(include=["object"]).columns:
+        values = df[col].dropna().astype(str)
+        if values.empty or values.str.match(DATE_PATTERN).mean() < 0.9:
+            continue
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            parsed = pd.to_datetime(df[col], errors="coerce")
+        if parsed.notna().sum() >= 0.9 * df[col].notna().sum():
+            found[col] = parsed
+    return found
+
+
+def _analyze_temporal_patterns(df: pd.DataFrame) -> dict:
+    """Date range, gaps, volume spikes, and monthly / weekday patterns for each detected date column."""
+    numeric, _ = _split_columns(df)
+    date_cols = _find_datetime_columns(df)
+    if not date_cols:
+        return {"datetime_columns": [], "note": "No date columns detected."}
+
+    analysis = {}
+    for col, parsed in list(date_cols.items())[:2]:
+        dates = parsed.dropna()
+        if dates.empty:
+            continue
+        daily = dates.dt.normalize().value_counts().sort_index()
+        full_range = pd.date_range(daily.index.min(), daily.index.max(), freq="D")
+        daily = daily.reindex(full_range, fill_value=0)
+
+        # Spikes use Tukey's far fence on daily volume, which is not skewed by the spike itself.
+        q1, q3 = daily.quantile(0.25), daily.quantile(0.75)
+        spikes = daily[daily > q3 + 3 * (q3 - q1)] if q3 > q1 else daily.iloc[0:0]
+
+        weekdays = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+        by_weekday = dates.dt.day_name().value_counts().reindex(weekdays, fill_value=0)
+        by_month = dates.dt.to_period("M").value_counts().sort_index()
+
+        monthly_means = {}
+        if numeric:
+            monthly = (
+                df.loc[parsed.notna(), numeric[:3]]
+                .groupby(parsed[parsed.notna()].dt.to_period("M"))
+                .mean()
+                .round(2)
+            )
+            monthly_means = {str(period): row.to_dict() for period, row in monthly.iterrows()}
+
+        analysis[col] = {
+            "start": str(daily.index.min().date()),
+            "end": str(daily.index.max().date()),
+            "span_days": int(len(daily)),
+            "days_with_records": int((daily > 0).sum()),
+            "days_without_records": int((daily == 0).sum()),
+            "unparseable_values": int(df[col].notna().sum() - len(dates)),
+            "daily_records": {
+                "mean": round(float(daily.mean()), 2),
+                "median": float(daily.median()),
+                "max": int(daily.max()),
+            },
+            "spike_days": {str(day.date()): int(count) for day, count in spikes.sort_values(ascending=False).head(5).items()},
+            "records_by_month": {str(period): int(count) for period, count in by_month.items()},
+            "records_by_weekday": {day: int(count) for day, count in by_weekday.items()},
+            "monthly_means": monthly_means,
+        }
+
+    return {"datetime_columns": list(analysis), "analysis": analysis}
 
 
 class EDAWorkflow:
@@ -219,28 +448,33 @@ def make_eda_baseline_workflow(
             "results": results,
         }
     
+    def _run_analysis(state: EDAState, step_name: str, analysis_fn):
+        """Shared node body: rebuild the DataFrame, run one analysis, record it as the current step."""
+        logger.info("Running %s", step_name)
+        df = pd.DataFrame.from_dict(state.get("dataframe"))
+        results = state.get("results", {})
+        results[step_name] = analysis_fn(df)
+        return {
+            "current_step": step_name,
+            "results": results,
+        }
+
     def compute_aggregates_node(state: EDAState):
-        """Compute group-by aggregates on key columns.
-        
-        TODO: Implement this analysis tool.
-        
-        See profile_dataset_node and analyze_missingness_node for reference.
-        Store your results in results["compute_aggregates"] and return
-        {"current_step": "compute_aggregates", "results": results}.
-        """
-        logger.info("Computing aggregates")
-    
+        """Group-by aggregates (count, mean, sum) of numeric columns by categorical columns."""
+        return _run_analysis(state, "compute_aggregates", _compute_aggregates)
+
     def analyze_relationships_node(state: EDAState):
-        """Analyze relationships between variables.
-        
-        TODO: Implement this analysis tool.
-        
-        See profile_dataset_node and analyze_missingness_node for reference.
-        Store your results in results["analyze_relationships"] and return
-        {"current_step": "analyze_relationships", "results": results}.
-        """
-        logger.info("Analyzing relationships")
-    
+        """Numeric correlations and categorical-to-numeric associations."""
+        return _run_analysis(state, "analyze_relationships", _analyze_relationships)
+
+    def detect_outliers_node(state: EDAState):
+        """IQR-based outlier detection on numeric columns."""
+        return _run_analysis(state, "detect_outliers", _detect_outliers)
+
+    def analyze_temporal_patterns_node(state: EDAState):
+        """Date range, gaps, volume spikes and seasonality for detected date columns."""
+        return _run_analysis(state, "analyze_temporal_patterns", _analyze_temporal_patterns)
+
     def extract_observations_node(state: EDAState):
         """Extract observations from the latest analysis results using LLM."""
         logger.info("Extracting observations")
@@ -312,29 +546,29 @@ def make_eda_baseline_workflow(
         }
     
     workflow = StateGraph(EDAState)
-    
-    workflow.add_node("profile_dataset", profile_dataset_node)
-    workflow.add_node("extract_observations_1", extract_observations_node)
-    workflow.add_node("analyze_missingness", analyze_missingness_node)
-    workflow.add_node("extract_observations_2", extract_observations_node)
-    workflow.add_node("compute_aggregates", compute_aggregates_node)
-    workflow.add_node("extract_observations_3", extract_observations_node)
-    workflow.add_node("analyze_relationships", analyze_relationships_node)
-    workflow.add_node("extract_observations_4", extract_observations_node)
+
+    # Each analysis step is followed by an LLM observation step, then the next analysis step.
+    analysis_steps = [
+        ("profile_dataset", profile_dataset_node),
+        ("analyze_missingness", analyze_missingness_node),
+        ("compute_aggregates", compute_aggregates_node),
+        ("analyze_relationships", analyze_relationships_node),
+        ("detect_outliers", detect_outliers_node),
+        ("analyze_temporal_patterns", analyze_temporal_patterns_node),
+    ]
+
+    workflow.set_entry_point(analysis_steps[0][0])
+    for i, (step_name, step_fn) in enumerate(analysis_steps):
+        observe_name = f"extract_observations_{i + 1}"
+        workflow.add_node(step_name, step_fn)
+        workflow.add_node(observe_name, extract_observations_node)
+        workflow.add_edge(step_name, observe_name)
+        next_name = analysis_steps[i + 1][0] if i + 1 < len(analysis_steps) else "synthesize_findings"
+        workflow.add_edge(observe_name, next_name)
+
     workflow.add_node("synthesize_findings", synthesize_findings_node)
-    
-    workflow.set_entry_point("profile_dataset")
-    
-    workflow.add_edge("profile_dataset", "extract_observations_1")
-    workflow.add_edge("extract_observations_1", "analyze_missingness")
-    workflow.add_edge("analyze_missingness", "extract_observations_2")
-    workflow.add_edge("extract_observations_2", "compute_aggregates")
-    workflow.add_edge("compute_aggregates", "extract_observations_3")
-    workflow.add_edge("extract_observations_3", "analyze_relationships")
-    workflow.add_edge("analyze_relationships", "extract_observations_4")
-    workflow.add_edge("extract_observations_4", "synthesize_findings")
     workflow.add_edge("synthesize_findings", END)
-    
+
     app = workflow.compile(checkpointer=checkpointer, name=WORKFLOW_NAME)
     
     return app
