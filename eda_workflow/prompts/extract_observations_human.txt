@@ -3,3 +3,6 @@ The following results are from the **{step_name}** step of an exploratory data a
 
 # Results
 {results}
+
+# Task
+Extract 1-2 concise, actionable observations from the results above.

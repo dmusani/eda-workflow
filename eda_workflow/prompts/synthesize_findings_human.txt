@@ -1,2 +1,5 @@
 # Observations
 {observations}
+
+# Task
+Write the summary and recommendations based on the observations above.
